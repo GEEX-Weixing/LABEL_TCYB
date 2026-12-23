@@ -1,0 +1,4 @@
+torch>=2.2,<2.9
+torch-geometric>=2.6,<2.8
+numpy>=1.24,<3
+scipy>=1.10
