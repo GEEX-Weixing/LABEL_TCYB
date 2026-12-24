@@ -11,6 +11,13 @@ from data import RATES, canonical, load_graph, make_split, run_keys
 from rewire import rewire
 
 
+# Backbone training schedule: 100 + 3 * (60 + 40) = 400 epochs.
+PRETRAIN_EPOCHS = 100
+STAGES = 3
+SNC_EPOCHS = 60
+N2C_EPOCHS = 40
+
+
 def fit(data, split, backbone, mode, local, device):
     train, val, test = (idx.to(device) for idx in split)
     x, y, edge = (t.to(device) for t in (data.x, data.y, data.edge_index))
@@ -54,7 +61,7 @@ def fit(data, split, backbone, mode, local, device):
         if local:
             batches = list(one_hop_batches(train, [edge, other], len(x), 1024))
             print("Local batch sizes:", [len(idx) for _, idx, _ in batches])
-        for _ in range(400):
+        for _ in range(SNC_EPOCHS):
             net.train()
             if local:
                 supervised_step()
@@ -68,30 +75,38 @@ def fit(data, split, backbone, mode, local, device):
                 update(ce(z) + ce(w) + 0.1 * loss)
                 del z, w, loss
 
-    for _ in range(400):
+    for _ in range(PRETRAIN_EPOCHS):
         supervised_step()
     edge = adjust()
-    for _ in range(3):
+    checkpoints = []
+    for stage in range(STAGES):
         structural()
         anchors, groups = local_clusters(predict(), state, 5, 0.95)
-        for _ in range(40):
+        for _ in range(N2C_EPOCHS):
             net.train()
             z, _ = net(x, edge)
             loss = n2c_loss(anchors, groups, z)
             update(ce(z) + 0.5 * loss)
             del z, loss
+            if stage == STAGES - 1:
+                # Keep epochs 361-400 on CPU until the final graph is available.
+                checkpoints.append({
+                    k: v.detach().to("cpu", copy=True)
+                    for k, v in net.state_dict().items()
+                })
         _, groups = local_clusters(predict(), state, 5, 0.95)
         state = expand(state, groups)
         edge = adjust()
 
-    # The graph stays fixed during the final fit and evaluation.
+    # Compare checkpoints on the same final graph used for testing.
+    # Validation performs no further training or rewiring.
     best = -1
-    for _ in range(40):
-        supervised_step()
+    for checkpoint in checkpoints:
+        net.load_state_dict(checkpoint)
         correct = int((predict()[val].argmax(-1) == y[val]).sum())
         if correct > best:
             best = correct
-            weights = {k: v.detach().cpu().clone() for k, v in net.state_dict().items()}
+            weights = checkpoint
     net.load_state_dict(weights)
     return int((predict()[test].argmax(-1) == y[test]).sum())
 
